@@ -3,72 +3,116 @@
  Created:	12.11.2021 22:11:42
  Author:	Samuel Nitzsche
 */
+#include <time.h>
 #include <string>
 #include <WiFi.h>
-#include <uuid.h>
 #include <SPIFFS.h>
 #include <Update.h>
 #include <Arduino.h>
-#include <WiFiUdp.h>
-#include <NTPClient.h>
+#include <ESPmDNS.h>
 #include <Arduino_JSON.h>
-#include <AsyncElegantOTA.h>
-#include <WebSocketsClient.h>
 #include <Adafruit_NeoPixel.h>
 #include <ESPAsyncWebServer.h>
+#include <ElegantOTA.h>
+#include "ObsClient.h"
+
+#if !__has_include("secrets.h")
+#error "Please copy include/secrets.example.h to include/secrets.h and enter your WiFi data"
+#endif
+#include "secrets.h"
 
 #define PIN_LED 12
 #define NUM_LEDS 158
-#define WIFI_SSID "REMOVED"
-#define WIFI_PASSWORD "REMOVED"
 
-#define WEBSOCKET_IP_ADDRESS "192.168.1.38"
-#define WEBSOCKET_PORT 4446
+// The device is reachable at http://<HOSTNAME>.local
+#define HOSTNAME "twitch-led-schild"
+#define WIFI_CONNECT_TIMEOUT 20000
+#define WIFI_RETRY_INTERVAL 30000
+
+// German time zone including daylight saving time
+#define TIMEZONE "CET-1CEST,M3.5.0,M10.5.0/3"
+#define NTP_SERVER "pool.ntp.org"
+
+// Default port of obs-websocket 5.x, default port of 4.x and a custom port
+const uint16_t OBS_PORTS[] = {4455, 4444, 4446};
 
 #define LOG_SIZE 32768
 
-// Create a WiFiClient
-WiFiClient client;
-// Create a webSocketClient for OBS
-WebSocketsClient webSocket;
+#define SETTINGS_FILE "/settings.json"
+#define SETTINGS_TEMP_FILE "/settings.tmp"
+#define SETTINGS_MAX_SIZE 1024
+#define SETTINGS_DEFAULT "{\"streamingColor\":\"#ff0080\",\"recordingColor\":\"#0095ff\",\"brightnessIndex\":20,\"manualControl\":false,\"manualColor\":\"#0077ff\",\"useShutOffTime\":true,\"shutOffTime\":{\"hour\":1,\"minute\":0}}"
+
+// Reports the status of OBS
+ObsClient obs;
 // Create AsyncWebServer object on port 80
 AsyncWebServer server(80);
-// Create a Json object to save all settings in RAM
-JSONVar allSettings;
 
-WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "pool.ntp.org", 3600, 60000);
+struct Settings
+{
+	uint32_t streamingColor;
+	uint32_t recordingColor;
+	uint32_t manualColor;
+	uint8_t brightness;
+	bool manualControl;
+	bool useShutOffTime;
+	int shutOffTime; // hour * 100 + minute
+};
+
+// The web server runs in its own task. Everything the web server and loop() share
+// (settings, LED state, pixels) must only be accessed while holding stateMutex.
+SemaphoreHandle_t stateMutex;
+SemaphoreHandle_t logMutex;
+
+struct StateLock
+{
+	StateLock() { xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY); }
+	~StateLock() { xSemaphoreGiveRecursive(stateMutex); }
+};
+
+Settings settings;
+String settingsJson;
 
 Adafruit_NeoPixel pixels(NUM_LEDS, PIN_LED, NEO_GRB + NEO_KHZ800);
 
-bool sendInitialRequest = true;
 bool ledTimeSwitch = false;
 bool currentlyStreaming = false;
 bool currentlyRecording = false;
-String obsUuidResponse;
 char logArray[LOG_SIZE];
-int logPointer = 0;
+size_t logPointer = 0;
+bool logWrapped = false;
+volatile bool rebootRequested = false;
+bool mdnsStarted = false;
 
 // Function declaration
 void checkShutOffTime();
+bool getLocalTimeInfo(struct tm &info);
 bool isRealtimeBetween(int start, int end);
-uint32_t hexToUInt32(String hexColor);
+bool parseColor(const char *hexColor, uint32_t &color);
+bool parseSettings(const String &json, Settings &result);
+bool applySettings(const String &json);
+bool saveSettings(const String &json);
 void loadAllSettings();
+void startMdns();
 void ledUpdate();
-void ledLoop(const char *color);
-void ledSetBrightness();
-void webSocketEvent(WStype_t type, uint8_t *payload, size_t length);
-void logPrintf(const char *format, ...);
+void ledFill(uint32_t color);
+void obsStatusChanged(bool streaming, bool recording);
+void obsLog(const String &message);
 void logPrint(String str, bool addTime = true);
 void logPrintln();
 void logPrintln(String str, bool addTime = true);
 void logStringAndSerialPrint(String str, bool addTime = true);
-String logArrayToString();
+size_t readLog(uint8_t *buffer, size_t maxLen, size_t start, size_t length, size_t index);
 
 // Function definition
 void setup()
 {
+	stateMutex = xSemaphoreCreateRecursiveMutex();
+	logMutex = xSemaphoreCreateMutex();
+
 	pixels.begin(); // INITIALIZE NeoPixel strip object (REQUIRED)
+	pixels.clear();
+	pixels.show();
 
 	// Start Serial Connection
 	Serial.begin(115200);
@@ -78,29 +122,43 @@ void setup()
 	if (!SPIFFS.begin(true))
 	{
 		logPrintln("An Error has occurred while mounting SPIFFS");
-		return;
+		// Continue anyway, so that the LEDs and the OTA update still work
 	}
+
+	loadAllSettings();
+	ledUpdate();
 
 	// Start connecting to a WiFi network
 	logPrint("[WiFi] Connecting to ");
 	logPrint(WIFI_SSID, false);
 
-	WiFi.setHostname("Twitch-LED-Schild");
+	WiFi.setHostname(HOSTNAME);
+	WiFi.mode(WIFI_STA);
+	WiFi.setAutoReconnect(true);
+	WiFi.setSleep(false); // Power saving makes the web interface and mDNS unreliable
 	WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-	while (WiFi.status() != WL_CONNECTED)
+
+	// Do not wait forever, loop() keeps trying to connect
+	unsigned long connectStart = millis();
+	while (WiFi.status() != WL_CONNECTED && millis() - connectStart < WIFI_CONNECT_TIMEOUT)
 	{
 		delay(500);
 		logPrint(".", false);
 	}
-
 	logPrintln();
-	logPrintln("[WiFi] Connected");
-	logPrint("[WiFi] IP address: ");
-	logPrintln(WiFi.localIP().toString(), false);
 
-	loadAllSettings();
+	if (WiFi.status() == WL_CONNECTED)
+	{
+		logPrintln("[WiFi] Connected");
+		logPrintln("[WiFi] IP address: " + WiFi.localIP().toString());
+	}
+	else
+	{
+		logPrintln("[WiFi] Not connected yet, trying again in the background");
+	}
 
-	timeClient.begin();
+	// Synchronizes the time in the background
+	configTzTime(TIMEZONE, NTP_SERVER);
 
 	// Route for root / web page
 	server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
@@ -108,32 +166,50 @@ void setup()
 	server.on("/getSettings", HTTP_GET, [](AsyncWebServerRequest *request)
 			  {
 		logPrintln("[WebsiteUI] Request");
-		AsyncResponseStream* response = request->beginResponseStream("application/json");
-		File file = SPIFFS.open("/settings.json", "r");
-		String json = file.readString();
-		response->print(json);
-		request->send(response); });
+		StateLock lock;
+		request->send(200, "application/json", settingsJson); });
 	server.on(
-		"/postSettings", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL,
+		"/postSettings", HTTP_POST, [](AsyncWebServerRequest *request)
+		{
+			// Called after the body has been received completely
+			if (request->contentLength() > SETTINGS_MAX_SIZE)
+			{
+				request->send(413);
+				return;
+			}
+			if (request->_tempObject == NULL)
+			{
+				request->send(400);
+				return;
+			}
+
+			String postContent = (const char *)request->_tempObject;
+			if (!applySettings(postContent))
+			{
+				logPrintln("[WebsiteUI] Invalid settings rejected");
+				request->send(400);
+				return;
+			}
+			logPrintln("[WebsiteUI] Saving settings: " + postContent);
+			request->send(saveSettings(postContent) ? 200 : 500);
+		},
+		nullptr,
 		[](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
 		{
-			// The following print statements work + removing them makes no difference
-			// This is displayed on monitor "Content type::application/x-www-form-urlencoded"
-			String postContent = "";
-			for (size_t i = 0; i < len; i++)
+			// The body can arrive in several parts
+			if (total > SETTINGS_MAX_SIZE)
 			{
-				postContent += (char)data[i];
+				return;
 			}
-			logPrint("[WebsiteUI] Einstellungen werden gespeichert: ");
-			logPrintln(postContent, false);
-			File file = SPIFFS.open("/settings.json", "w+");
-			file.print(postContent);
-			file.close();
-			allSettings = JSON.parse(postContent);
-			ledSetBrightness();
-			ledUpdate();
-			checkShutOffTime();
-			request->send(200);
+			if (index == 0 && request->_tempObject == NULL)
+			{
+				// Is freed by the web server together with the request
+				request->_tempObject = calloc(total + 1, 1);
+			}
+			if (request->_tempObject != NULL && index + len <= total)
+			{
+				memcpy((char *)request->_tempObject + index, data, len);
+			}
 		});
 
 	// Route to load style CSS file
@@ -161,58 +237,62 @@ void setup()
 
 	// Route to load the logs
 	server.on("/log", HTTP_GET, [](AsyncWebServerRequest *request)
-			  { request->send(200, "text/plain", logArrayToString()); });
+			  {
+		xSemaphoreTake(logMutex, portMAX_DELAY);
+		size_t start = logWrapped ? logPointer : 0;
+		size_t length = logWrapped ? LOG_SIZE : logPointer;
+		xSemaphoreGive(logMutex);
+		// Send in chunks, a copy of the whole log would not reliably fit into the RAM
+		request->send(request->beginChunkedResponse("text/plain", [start, length](uint8_t *buffer, size_t maxLen, size_t index) -> size_t
+													{ return readLog(buffer, maxLen, start, length, index); })); });
 	// Route to get the free Heap
 	server.on("/stats", HTTP_GET, [](AsyncWebServerRequest *request)
 			  { request->send(200, "text/plain", "Free Heap" + String(ESP.getFreeHeap())); });
 	// Route to Reboot ESP
 	server.on("/reboot", HTTP_GET, [](AsyncWebServerRequest *request)
-			  { request->send(200, "text/plain", "Rebooting now...");  logPrintln("Rebooting..."); delay(100); ESP.restart(); });
+			  { request->send(200, "text/plain", "Rebooting now...");  logPrintln("Rebooting..."); rebootRequested = true; });
 
 	// Start ElegantOTAs
-	AsyncElegantOTA.begin(&server);
+	ElegantOTA.begin(&server);
 
 	// Start server
 	server.begin();
 
-	// Server address, port and URL
-	webSocket.begin(WEBSOCKET_IP_ADDRESS, WEBSOCKET_PORT, "/");
-
-	// Event handler
-	webSocket.onEvent(webSocketEvent);
-
-	// Try again after ... time if connection has failed
-	webSocket.setReconnectInterval(60000);
-
-	ledUpdate();
+	obs.begin(OBS_HOST, OBS_PORTS, sizeof(OBS_PORTS) / sizeof(OBS_PORTS[0]), OBS_PASSWORD, obsStatusChanged, obsLog);
 }
 
 unsigned long previousMillisWiFi = 0;
 unsigned long previousMillisOffTime = 0;
-unsigned long interval = 60000;
 void loop()
 {
-	webSocket.loop();
+	if (rebootRequested)
+	{
+		delay(500); // Give the web server time to send the response
+		ESP.restart();
+	}
+
+	ElegantOTA.loop();
+	obs.loop();
 
 	unsigned long currentMillis = millis();
+	if (WiFi.status() == WL_CONNECTED)
+	{
+		previousMillisWiFi = currentMillis;
+		if (!mdnsStarted)
+		{
+			startMdns();
+		}
+	}
 	// if WiFi is down, try reconnecting
-	if ((currentMillis - previousMillisWiFi >= interval) && (WiFi.status() != WL_CONNECTED))
+	else if (currentMillis - previousMillisWiFi >= WIFI_RETRY_INTERVAL)
 	{
 		logPrintln("[WiFi] Reconnecting to WiFi...");
 		WiFi.disconnect();
 		WiFi.reconnect();
 		previousMillisWiFi = currentMillis;
 	}
-	else if (webSocket.isConnected() && sendInitialRequest)
-	{
-		sendInitialRequest = false;
-		logPrintln("[WebSocket] Sending Request");
-		String uuid = StringUUIDGen();
-		obsUuidResponse = uuid;
-		webSocket.sendTXT("{\"message-id\":\"" + uuid + "\",\"request-type\":\"GetStreamingStatus\"}");
-	}
 
-	if (currentMillis - previousMillisOffTime >= interval)
+	if (currentMillis - previousMillisOffTime >= 1000)
 	{
 		checkShutOffTime();
 		previousMillisOffTime = currentMillis;
@@ -221,19 +301,33 @@ void loop()
 	delay(100);
 }
 
-bool tempLedTimeSwitch = false;
-void checkShutOffTime()
+unsigned long previousMillisMdns = 0;
+void startMdns()
 {
-	int shutOffTime = (int)allSettings["shutOffTime"]["hour"] * 100 + (int)allSettings["shutOffTime"]["minute"];
-
-	if ((bool)allSettings["useShutOffTime"] && isRealtimeBetween(shutOffTime, 600))
+	// Only retry every 10 seconds if it has failed
+	if (previousMillisMdns != 0 && millis() - previousMillisMdns < 10000)
 	{
-		ledTimeSwitch = true;
+		return;
+	}
+	previousMillisMdns = millis();
+
+	if (MDNS.begin(HOSTNAME))
+	{
+		MDNS.addService("http", "tcp", 80);
+		mdnsStarted = true;
+		logPrintln("[mDNS] Reachable at http://" HOSTNAME ".local (" + WiFi.localIP().toString() + ")");
 	}
 	else
 	{
-		ledTimeSwitch = false;
+		logPrintln("[mDNS] Could not be started");
 	}
+}
+
+bool tempLedTimeSwitch = false;
+void checkShutOffTime()
+{
+	StateLock lock;
+	ledTimeSwitch = settings.useShutOffTime && isRealtimeBetween(settings.shutOffTime, 600);
 
 	// To prevent too many updates on the LEDs
 	if (ledTimeSwitch != tempLedTimeSwitch)
@@ -244,10 +338,22 @@ void checkShutOffTime()
 	}
 }
 
+// Returns false as long as the time has not been synchronized
+bool getLocalTimeInfo(struct tm &info)
+{
+	time_t now = time(NULL);
+	localtime_r(&now, &info);
+	return info.tm_year >= 2020 - 1900;
+}
+
 bool isRealtimeBetween(int start, int end)
 {
-	timeClient.update();
-	int realtime = timeClient.getHours() * 100 + timeClient.getMinutes();
+	struct tm info;
+	if (!getLocalTimeInfo(info))
+	{
+		return false;
+	}
+	int realtime = info.tm_hour * 100 + info.tm_min;
 
 	if ((realtime >= start && realtime < end) || (start > end && (realtime >= start || realtime < end)))
 	{
@@ -259,218 +365,178 @@ bool isRealtimeBetween(int start, int end)
 	}
 }
 
-uint32_t hexToUInt32(String hexColor)
+// Accepts #RRGGBB and #RRGGBBAA (alpha is ignored)
+bool parseColor(const char *hexColor, uint32_t &color)
 {
+	if (hexColor == NULL)
+	{
+		return false;
+	}
 	if (hexColor[0] == '#')
 	{
-		hexColor = hexColor.substring(1);
+		hexColor++;
 	}
 
-	while (hexColor.length() != 6)
+	size_t length = strlen(hexColor);
+	if ((length != 6 && length != 8) || strspn(hexColor, "0123456789abcdefABCDEF") != length)
 	{
-		hexColor += "0";
+		return false;
 	}
 
-	int r = strtol(hexColor.substring(0, 2).c_str(), NULL, 16);
-	int g = strtol(hexColor.substring(2, 4).c_str(), NULL, 16);
-	int b = strtol(hexColor.substring(4, 6).c_str(), NULL, 16);
-	return pixels.Color(r, g, b);
+	uint32_t value = strtoul(hexColor, NULL, 16);
+	color = length == 8 ? value >> 8 : value;
+	return true;
+}
+
+bool parseSettings(const String &json, Settings &result)
+{
+	JSONVar parsed = JSON.parse(json);
+	if (JSON.typeof(parsed) != "object" ||
+		JSON.typeof(parsed["streamingColor"]) != "string" ||
+		JSON.typeof(parsed["recordingColor"]) != "string" ||
+		JSON.typeof(parsed["manualColor"]) != "string" ||
+		JSON.typeof(parsed["brightnessIndex"]) != "number" ||
+		JSON.typeof(parsed["manualControl"]) != "boolean" ||
+		JSON.typeof(parsed["useShutOffTime"]) != "boolean" ||
+		JSON.typeof(parsed["shutOffTime"]) != "object" ||
+		JSON.typeof(parsed["shutOffTime"]["hour"]) != "number" ||
+		JSON.typeof(parsed["shutOffTime"]["minute"]) != "number")
+	{
+		return false;
+	}
+
+	if (!parseColor((const char *)parsed["streamingColor"], result.streamingColor) ||
+		!parseColor((const char *)parsed["recordingColor"], result.recordingColor) ||
+		!parseColor((const char *)parsed["manualColor"], result.manualColor))
+	{
+		return false;
+	}
+
+	int brightness = (int)parsed["brightnessIndex"];
+	int hour = (int)parsed["shutOffTime"]["hour"];
+	int minute = (int)parsed["shutOffTime"]["minute"];
+	if (brightness < 0 || brightness > 255 || hour < 0 || hour > 23 || minute < 0 || minute > 59)
+	{
+		return false;
+	}
+
+	result.brightness = brightness;
+	result.manualControl = (bool)parsed["manualControl"];
+	result.useShutOffTime = (bool)parsed["useShutOffTime"];
+	result.shutOffTime = hour * 100 + minute;
+	return true;
+}
+
+// Changes nothing if the settings are invalid
+bool applySettings(const String &json)
+{
+	Settings newSettings;
+	if (!parseSettings(json, newSettings))
+	{
+		return false;
+	}
+
+	StateLock lock;
+	settings = newSettings;
+	settingsJson = json;
+	checkShutOffTime();
+	ledUpdate();
+	return true;
+}
+
+// Write to a temporary file first, so that a power loss can not destroy the settings
+bool saveSettings(const String &json)
+{
+	File file = SPIFFS.open(SETTINGS_TEMP_FILE, "w");
+	if (!file)
+	{
+		logPrintln("[Settings] Could not open file for writing");
+		return false;
+	}
+	size_t written = file.print(json);
+	file.close();
+	if (written != json.length())
+	{
+		logPrintln("[Settings] Could not write file");
+		return false;
+	}
+
+	SPIFFS.remove(SETTINGS_FILE);
+	if (!SPIFFS.rename(SETTINGS_TEMP_FILE, SETTINGS_FILE))
+	{
+		logPrintln("[Settings] Could not replace file");
+		return false;
+	}
+	return true;
 }
 
 void loadAllSettings()
 {
-	File file = SPIFFS.open("/settings.json", "r");
-	String json = file.readString();
-	logPrintln("[Settings] " + json);
-	allSettings = JSON.parse(json);
-	ledSetBrightness();
+	// The temporary file only matters if the power was lost while saving
+	const char *paths[] = {SETTINGS_FILE, SETTINGS_TEMP_FILE};
+	for (const char *path : paths)
+	{
+		if (!SPIFFS.exists(path))
+		{
+			continue;
+		}
+		File file = SPIFFS.open(path, "r");
+		String json = file.readString();
+		file.close();
+		if (applySettings(json))
+		{
+			logPrintln("[Settings] " + json);
+			return;
+		}
+	}
+
+	logPrintln("[Settings] No valid settings found, using defaults");
+	applySettings(SETTINGS_DEFAULT);
 }
 
 void ledUpdate()
 {
-	if (!(bool)allSettings["manualControl"] && ledTimeSwitch)
-	{
-		pixels.clear();
-		pixels.show();
-		return;
-	}
+	StateLock lock;
+	uint32_t color = 0;
 
-	if ((bool)allSettings["manualControl"])
+	if (settings.manualControl)
 	{
-		ledLoop((const char *)allSettings["manualColor"]);
+		color = settings.manualColor;
+	}
+	else if (ledTimeSwitch)
+	{
+		color = 0;
 	}
 	else if (currentlyStreaming)
 	{
-		ledLoop((const char *)allSettings["streamingColor"]);
+		color = settings.streamingColor;
 	}
 	else if (currentlyRecording)
 	{
-		ledLoop((const char *)allSettings["recordingColor"]);
+		color = settings.recordingColor;
 	}
-	else
-	{
-		pixels.clear();
-		pixels.show();
-	}
+
+	ledFill(color);
 }
 
-void ledLoop(const char *color)
+void ledFill(uint32_t color)
 {
-	for (size_t i = 0; i < NUM_LEDS; i++)
-	{
-		pixels.setPixelColor(i, hexToUInt32(color));
-	}
+	pixels.setBrightness(settings.brightness);
+	pixels.fill(color);
 	pixels.show();
 }
 
-void ledSetBrightness()
+void obsStatusChanged(bool streaming, bool recording)
 {
-	pixels.setBrightness((int)allSettings["brightnessIndex"]);
-	pixels.show();
+	StateLock lock;
+	currentlyStreaming = streaming;
+	currentlyRecording = recording;
+	ledUpdate();
 }
 
-void webSocketEvent(WStype_t type, uint8_t *payload, size_t length)
+void obsLog(const String &message)
 {
-	switch (type)
-	{
-	case WStype_DISCONNECTED:
-		logPrintln("[WebSocket] Disconnected!");
-		sendInitialRequest = true;
-		currentlyStreaming = false;
-		currentlyRecording = false;
-		ledUpdate();
-		break;
-
-	case WStype_CONNECTED:
-		logPrintf("[WebSocket] Connected to URL: %s\n", (const char *)payload);
-		break;
-
-	case WStype_TEXT:
-	{
-		// logPrintf("[WebSocket] Got text: %s\n", payload);
-		JSONVar json = JSON.parse((char *)payload);
-		logPrintln((const char *)payload);
-
-		if (json.hasOwnProperty("message-id"))
-		{
-			if (obsUuidResponse == json["message-id"])
-			{
-				if (strcmp(json["status"], "ok") != 0)
-				{
-					logPrintln("[WebSocket] Status was revived as ERROR");
-					break;
-				}
-				if (json["streaming"])
-				{
-					logPrintln("[WebSocket] Status: live!");
-					currentlyStreaming = true;
-					ledUpdate();
-				}
-				else if (json["recording"])
-				{
-					logPrintln("[WebSocket] Status: recording!");
-					currentlyRecording = true;
-					ledUpdate();
-				}
-				else
-				{
-					logPrintln("[WebSocket] Status: not live!");
-					currentlyStreaming = false;
-					currentlyRecording = false;
-					ledUpdate();
-				}
-			}
-			else
-			{
-				logPrintln("UUIDs not equal!");
-			}
-		}
-		else if (json.hasOwnProperty("update-type"))
-		{
-			String updateType = (const char *)json["update-type"];
-
-			if (updateType == "StreamStarting" || updateType == "StreamStarted")
-			{
-				logPrintln("[WebSocket] Event: live!");
-				currentlyStreaming = true;
-				ledUpdate();
-			}
-			else if (updateType == "RecordingStarting" || updateType == "RecordingStarted" || updateType == "RecordingResumed")
-			{
-				logPrintln("[WebSocket] Event: recoding!");
-				currentlyRecording = true;
-				ledUpdate();
-			}
-			else if (updateType == "StreamStopping" || updateType == "StreamStopped")
-			{
-				logPrintln("[WebSocket] Event: not live!");
-				currentlyStreaming = false;
-				ledUpdate();
-			}
-			else if (updateType == "RecordingStopping" || updateType == "RecordingStopped" || updateType == "RecordingPaused")
-			{
-				logPrintln("[WebSocket] Event: not recording!");
-				currentlyRecording = false;
-				ledUpdate();
-			}
-			else if (updateType == "StreamStatus")
-			{
-				if (json.hasOwnProperty("streaming") && json.hasOwnProperty("recording"))
-				{
-					if (json["streaming"])
-					{
-						logPrintln("[WebSocket] StreamStatus: live!");
-						currentlyStreaming = true;
-						ledUpdate();
-					}
-					else if (json["recording"])
-					{
-						logPrintln("[WebSocket] StreamStatus: recoding!");
-						currentlyRecording = true;
-						ledUpdate();
-					}
-					else
-					{
-						logPrintln("[WebSocket] StreamStatus: not live!");
-						currentlyStreaming = false;
-						currentlyRecording = false;
-						ledUpdate();
-					}
-				}
-			}
-			else if (updateType == "Exiting")
-			{
-				logPrintln("[WebSocket] OBS is closing... Disconnecting");
-				currentlyStreaming = false;
-				currentlyRecording = false;
-				ledUpdate();
-				webSocket.disconnect();
-				sendInitialRequest = true;
-			}
-		}
-		else
-		{
-			logPrintln("[WebSocket] Not known json response");
-		}
-		break;
-	}
-
-	case WStype_ERROR:
-		logPrintf("[WebSocket] Error: %s\n", (const char *)payload);
-		break;
-
-	default:
-		break;
-	}
-}
-
-void logPrintf(const char *format, ...)
-{
-	char buff[128];
-	va_list arg;
-	va_start(arg, format);
-	sprintf(buff, format, arg);
-	logStringAndSerialPrint(buff);
+	logPrintln(message);
 }
 
 void logPrint(String str, bool addTime)
@@ -493,32 +559,44 @@ void logStringAndSerialPrint(String str, bool addTime)
 	String tempString;
 	if (addTime)
 	{
-		tempString = timeClient.getFormattedTime() + " | " + str;
+		char timeString[9] = "--:--:--";
+		struct tm info;
+		if (getLocalTimeInfo(info))
+		{
+			strftime(timeString, sizeof(timeString), "%H:%M:%S", &info);
+		}
+		tempString = String(timeString) + " | " + str;
 	}
 	else
 	{
 		tempString = str;
 	}
 
+	xSemaphoreTake(logMutex, portMAX_DELAY);
 	for (size_t i = 0; i < tempString.length(); i++)
 	{
 		logArray[logPointer] = tempString[i];
 		logPointer = (logPointer + 1) % LOG_SIZE;
+		if (logPointer == 0)
+		{
+			logWrapped = true;
+		}
 	}
+	xSemaphoreGive(logMutex);
 
 	Serial.print(tempString);
 }
 
-String logArrayToString()
+// Copies the next part of the log, returns 0 at the end
+size_t readLog(uint8_t *buffer, size_t maxLen, size_t start, size_t length, size_t index)
 {
-	String logStr = "Begin Free Heap: " + String(ESP.getFreeHeap()) + "\n";
-	for (size_t i = 0; i < LOG_SIZE; i++)
+	size_t count = 0;
+	xSemaphoreTake(logMutex, portMAX_DELAY);
+	while (count < maxLen && index + count < length)
 	{
-		if (logArray[(logPointer + i) % LOG_SIZE] != 0)
-		{
-			logStr += logArray[(logPointer + i) % LOG_SIZE];
-		}
+		buffer[count] = logArray[(start + index + count) % LOG_SIZE];
+		count++;
 	}
-	logStr += "End Free Heap: " + String(ESP.getFreeHeap()) + "\n";
-	return logStr;
+	xSemaphoreGive(logMutex);
+	return count;
 }
